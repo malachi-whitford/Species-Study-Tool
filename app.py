@@ -1,323 +1,406 @@
 import sqlite3
-import random
-from fastapi import FastAPI, Request
+import asyncio
+import aiohttp
+import csv
+import io
+from fastapi import FastAPI, BackgroundTasks
 from fastapi.responses import HTMLResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles 
+import requests
 
 app = FastAPI()
+
+# --- CONFIGURATION ---
+# I converted your pubhtml link to the CSV export link automatically:
+SHEET_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRa6p02-6mlbIzqb0-M5S4Q11eM6Q5mR6tzHl1rB4nFu0BHmscvDJXvadO9F9erfNfqHfk6l64c6kjD/pub?output=csv"
+
 DB_PATH = "study.db"
+ALLOWED_LICENSES = {"cc0", "cc-by", "cc-by-sa", "cc-by-nc", "cc-by-nc-sa", "cc-by-nc-nd"}
+MAX_IMAGES_PER_SPECIES = 5
 
-# Mount a "static" folder so we can serve the manifest and icons later
-# app.mount("/static", StaticFiles(directory="static"), name="static")
+# --- DATABASE SETUP ---
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("DROP TABLE IF EXISTS species")
+    conn.execute("DROP TABLE IF EXISTS images")
+    
+    conn.execute("""
+        CREATE TABLE species (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scientific_name TEXT,
+            common_name TEXT,
+            category TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE images (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            species_id INTEGER,
+            url TEXT,
+            photographer TEXT,
+            license TEXT,
+            hidden INTEGER DEFAULT 0,
+            FOREIGN KEY(species_id) REFERENCES species(id)
+        )
+    """)
+    conn.close()
 
-# --- EMBEDDED HTML (Updated for Local Storage) ---
+# --- ASYNC INATURALIST FETCHER ---
+async def fetch_images_for_species(session, species_id, sci_name):
+    try:
+        # 1. Find the Taxon ID
+        async with session.get("https://api.inaturalist.org/v1/taxa", params={"q": sci_name, "rank": "species"}) as resp:
+            data = await resp.json()
+            if not data["results"]: return []
+            taxon_id = data["results"][0]["id"]
+            
+        # 2. Get Photos (Sorted by Votes)
+        params = {
+            "taxon_id": taxon_id,
+            "photos": "true",
+            "license": ",".join(ALLOWED_LICENSES),
+            "per_page": 30,
+            "quality_grade": "research",
+            "order_by": "votes"
+        }
+        
+        images = []
+        async with session.get("https://api.inaturalist.org/v1/observations", params=params) as resp:
+            obs_data = await resp.json()
+            for obs in obs_data.get("results", []):
+                if len(images) >= MAX_IMAGES_PER_SPECIES: break
+                for photo in obs["photos"]:
+                    if len(images) >= MAX_IMAGES_PER_SPECIES: break
+                    if photo["license_code"] in ALLOWED_LICENSES:
+                        images.append((
+                            species_id,
+                            photo["url"].replace("square", "large"),
+                            photo.get("attribution", "(c) Unknown"),
+                            photo.get("license_code", "unknown")
+                        ))
+        return images
+    except:
+        return []
+
+async def rebuild_database():
+    print("⏳ Downloading Sheet...")
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    
+    try:
+        r = requests.get(SHEET_URL)
+        r.encoding = 'utf-8'
+        csv_file = io.StringIO(r.text)
+        reader = csv.DictReader(csv_file)
+        
+        species_to_fetch = []
+        
+        for row in reader:
+            # --- MAPPING YOUR COLUMNS HERE ---
+            sci_name = row.get("Scientific Name", "").strip()
+            com_name = row.get("Common Name", "").strip()
+            # We map "Group" -> category. If empty, defaults to "General"
+            category = row.get("Group", "General").strip()
+            
+            if not sci_name: continue 
+
+            cur = conn.execute(
+                "INSERT INTO species (scientific_name, common_name, category) VALUES (?, ?, ?)",
+                (sci_name, com_name, category)
+            )
+            species_to_fetch.append((cur.lastrowid, sci_name))
+        
+        conn.commit()
+        print(f"✅ Found {len(species_to_fetch)} species. Fetching images...")
+
+        # Parallel Fetching
+        async with aiohttp.ClientSession() as session:
+            tasks = [fetch_images_for_species(session, sid, name) for sid, name in species_to_fetch]
+            results = await asyncio.gather(*tasks)
+            
+            for batch in results:
+                for img in batch:
+                    conn.execute("INSERT INTO images (species_id, url, photographer, license) VALUES (?,?,?,?)", img)
+        
+        conn.commit()
+        print("🚀 Database Ready!")
+        
+    except Exception as e:
+        print(f"❌ Error building database: {e}")
+    finally:
+        conn.close()
+
+# --- FRONTEND (HTML) ---
 html_content = """
 <!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Clovis Plant Quiz</title>
-    <link rel="manifest" href="/manifest.json">
-    <meta name="theme-color" content="#4CAF50">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Clovis Botany Tool</title>
     <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; margin: 0; padding: 0; background-color: #f4f4f9; touch-action: manipulation; }
+        body { font-family: system-ui, sans-serif; margin: 0; background: #f0f2f5; }
+        .nav { background: #2E7D32; padding: 10px; display: flex; gap: 10px; overflow-x: auto; position: sticky; top: 0; z-index: 100; box-shadow: 0 2px 5px rgba(0,0,0,0.2); }
+        .nav button { background: none; border: none; color: #a5d6a7; padding: 10px 15px; font-weight: bold; cursor: pointer; white-space: nowrap; }
+        .nav button.active { color: white; background: rgba(255,255,255,0.2); border-radius: 20px; }
         
-        /* Mobile-First Navigation */
-        .nav { background: #2E7D32; display: flex; justify-content: space-around; padding: 0; box-shadow: 0 2px 5px rgba(0,0,0,0.2); position: sticky; top: 0; z-index: 100; }
-        .nav button { background: none; border: none; padding: 15px; color: #a5d6a7; font-size: 16px; font-weight: bold; width: 100%; }
-        .nav button.active { color: white; border-bottom: 4px solid white; background-color: #1b5e20; }
+        .container { max-width: 600px; margin: 20px auto; padding: 0 15px; }
+        
+        #category-bar { background: white; padding: 10px; margin-bottom: 20px; border-radius: 8px; display: flex; gap: 10px; overflow-x: auto; }
+        .cat-chip { padding: 5px 12px; background: #eee; border-radius: 15px; font-size: 14px; cursor: pointer; white-space: nowrap; }
+        .cat-chip.selected { background: #2E7D32; color: white; }
 
-        .container { max-width: 600px; margin: 20px auto; padding: 10px; }
+        .card { background: white; border-radius: 12px; padding: 20px; text-align: center; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+        img { width: 100%; height: 300px; object-fit: cover; border-radius: 8px; background: #ddd; }
+        input { width: 80%; padding: 12px; font-size: 16px; margin: 15px 0; border: 2px solid #ddd; border-radius: 8px; text-align: center; }
         
-        /* Quiz Elements */
-        .card { background: white; border-radius: 12px; padding: 20px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); text-align: center; }
-        img { width: 100%; height: 300px; object-fit: cover; border-radius: 8px; background-color: #eee; }
+        .stats-bar { display: flex; justify-content: space-between; margin-top: 15px; font-size: 14px; color: #666; }
+        textarea { width: 100%; height: 150px; padding: 10px; margin-bottom: 10px; border: 1px solid #ccc; border-radius: 8px; }
         
-        input[type=text] { width: 90%; padding: 12px; font-size: 18px; border: 2px solid #ddd; border-radius: 8px; margin: 15px 0; text-align: center; }
-        input[type=text]:focus { border-color: #2E7D32; outline: none; }
-        
-        .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
-        .btn { padding: 12px; font-size: 16px; border: none; border-radius: 8px; cursor: pointer; color: white; font-weight: bold; }
-        .btn-hint { background-color: #0288D1; }
-        .btn-skip { background-color: #F57C00; }
-        .btn-bad { background-color: #cfd8dc; color: #546e7a; font-size: 12px; margin-top: 20px; width: 100%; }
-        
-        .feedback { margin: 15px 0; font-size: 20px; font-weight: bold; min-height: 24px; }
-        .correct { color: #2E7D32; }
-        .incorrect { color: #c62828; }
-
-        /* Progress List */
-        .list-item { display: flex; justify-content: space-between; align-items: center; padding: 15px; border-bottom: 1px solid #eee; background: white; }
-        .list-item:first-child { border-top-left-radius: 12px; border-top-right-radius: 12px; }
-        .list-item:last-child { border-bottom-left-radius: 12px; border-bottom-right-radius: 12px; }
-        .badge { padding: 4px 10px; border-radius: 12px; font-size: 12px; color: white; font-weight: bold; }
-        .badge-new { background: #9e9e9e; }
-        .badge-learning { background: #ff9800; }
-        .badge-mastered { background: #2e7d32; }
-
+        .hidden { display: none; }
+        .btn { padding: 10px 20px; border-radius: 8px; border: none; cursor: pointer; color: white; font-weight: bold; }
+        .btn-blue { background: #1976D2; }
+        .feedback { font-size: 18px; font-weight: bold; margin: 10px 0; min-height: 24px; }
+        .correct { color: #2E7D32; } .incorrect { color: #d32f2f; }
     </style>
 </head>
 <body>
 
-    <div class="nav">
-        <button class="tab-link active" onclick="switchTab('quiz')">QUIZ</button>
-        <button class="tab-link" onclick="switchTab('list')">PROGRESS</button>
-    </div>
+<div class="nav">
+    <button class="tab-btn active" onclick="switchTab('quiz')">Quiz</button>
+    <button class="tab-btn" onclick="switchTab('list')">Progress List</button>
+    <button class="tab-btn" onclick="switchTab('custom')">Custom List</button>
+    <div style="flex-grow:1"></div>
+    <button onclick="refreshData()">🔄 Refresh</button>
+</div>
 
-    <div class="container">
-        <div id="quiz-tab" class="tab-content">
-            <div class="card">
-                <h3 id="mode-title" style="margin-top:0; color:#555;">Identify Species</h3>
-                <img id="species-image" src="" alt="Loading...">
-                <div id="citation" style="font-size: 11px; color: #999; margin-top: 5px;"></div>
-                
-                <div id="feedback" class="feedback"></div>
-
-                <input type="text" id="answer" placeholder="Type name..." autocomplete="off">
-                
-                <div class="controls">
-                    <button class="btn btn-hint" onclick="getHint()">Hint / New Photo</button>
-                    <button class="btn btn-skip" onclick="fetchImage()">Skip</button>
-                </div>
-                
-                <button class="btn btn-bad" onclick="reportBadImage()">Report Bad Image</button>
+<div class="container">
+    <div id="quiz" class="tab-content">
+        <div id="category-bar"></div>
+        <div class="card">
+            <h3 id="mode-display" style="margin:0 0 10px 0; color:#555;">Identifying: All</h3>
+            <img id="quiz-img" src="" alt="Loading...">
+            <div id="citation" style="font-size: 10px; color: #aaa; margin-top: 4px;"></div>
+            <div id="feedback" class="feedback"></div>
+            <input type="text" id="answer" placeholder="Type scientific or common name..." autocomplete="off">
+            <div style="display:flex; gap:10px; justify-content:center;">
+                <button class="btn btn-blue" onclick="getHint()">Hint</button>
+                <button class="btn" style="background:#f57c00" onclick="nextImage()">Skip</button>
             </div>
-            
-            <div style="margin-top: 20px; text-align: center; color: #777;">
-                Mastered: <b id="count-mastered">0</b> &nbsp;|&nbsp; 
-                Learning: <b id="count-learning">0</b>
+            <div class="stats-bar">
+                <span>Streak: <b id="streak-disp">0</b></span>
+                <span>Mastered: <b id="mastered-disp">0</b></span>
             </div>
         </div>
+    </div>
 
-        <div id="list-tab" class="tab-content" style="display:none;">
+    <div id="list" class="tab-content hidden">
+        <div class="card" style="text-align:left">
+            <h3>My Mastery</h3>
             <div id="progress-list"></div>
         </div>
     </div>
 
+    <div id="custom" class="tab-content hidden">
+        <div class="card">
+            <h3>Custom Study List</h3>
+            <p>Paste a list of species names (one per line):</p>
+            <textarea id="custom-input" placeholder="Quercus agrifolia&#10;Pinus ponderosa"></textarea>
+            <button class="btn btn-blue" onclick="startCustom()">Start Custom Quiz</button>
+            <button class="btn" style="background:#666; margin-top:10px;" onclick="clearCustom()">Reset</button>
+        </div>
+    </div>
+</div>
+
 <script>
-// --- LOCAL STORAGE MANAGER ---
-// We store stats in the browser: { "Quercus agrifolia": {streak: 2}, ... }
-const STORAGE_KEY = "clovis_plant_stats";
-function getStats() {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY)) || {};
+let allSpecies = [];
+let activeCategory = "All";
+let customMode = false;
+let currentSpecies = null;
+let customList = [];
+
+function getStats() { return JSON.parse(localStorage.getItem('plant_stats')) || {}; }
+function saveStats(s) { localStorage.setItem('plant_stats', JSON.stringify(s)); }
+
+async function init() {
+    const res = await fetch('/species_data');
+    allSpecies = await res.json();
+    renderCategories();
+    renderProgress();
+    nextImage();
 }
-function saveStats(stats) {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(stats));
+
+function renderCategories() {
+    const cats = ["All", ...new Set(allSpecies.map(s => s.category).filter(c => c))];
+    const bar = document.getElementById('category-bar');
+    bar.innerHTML = cats.map(c => 
+        `<div class="cat-chip ${c === activeCategory ? 'selected' : ''}" onclick="selectCat('${c}')">${c}</div>`
+    ).join('');
 }
-function updateStreak(scientificName, correct, isRetry) {
-    const stats = getStats();
-    if (!stats[scientificName]) stats[scientificName] = { streak: 0 };
-    
-    if (correct) {
-        if (!isRetry) stats[scientificName].streak += 1;
+
+function selectCat(cat) {
+    activeCategory = cat;
+    customMode = false;
+    document.getElementById('mode-display').textContent = `Identifying: ${cat}`;
+    renderCategories();
+    nextImage();
+}
+
+function startCustom() {
+    const text = document.getElementById('custom-input').value;
+    if (!text.trim()) return;
+    customList = text.split('\\n').map(s => s.trim().toLowerCase()).filter(s => s);
+    customMode = true;
+    activeCategory = "Custom";
+    document.getElementById('mode-display').textContent = "Identifying: Custom List";
+    switchTab('quiz');
+    nextImage();
+}
+
+function clearCustom() {
+    customMode = false;
+    selectCat("All");
+}
+
+async function nextImage() {
+    let pool = [];
+    if (customMode) {
+        pool = allSpecies.filter(s => 
+            customList.includes(s.scientific_name.toLowerCase()) || 
+            customList.includes(s.common_name.toLowerCase())
+        );
+        if (pool.length === 0) { alert("No matches found."); return; }
     } else {
-        stats[scientificName].streak = 0;
+        if (activeCategory === "All") pool = allSpecies;
+        else pool = allSpecies.filter(s => s.category === activeCategory);
     }
-    saveStats(stats);
-    updateCounters();
-}
 
-// --- APP STATE ---
-let currentData = null;
-let hasFailedCurrent = false;
-
-// --- TAB LOGIC ---
-function switchTab(tab) {
-    document.getElementById('quiz-tab').style.display = tab === 'quiz' ? 'block' : 'none';
-    document.getElementById('list-tab').style.display = tab === 'list' ? 'block' : 'none';
-    document.querySelectorAll('.tab-link').forEach(b => b.classList.remove('active'));
-    event.target.classList.add('active');
+    if (pool.length === 0) return;
+    const target = pool[Math.floor(Math.random() * pool.length)];
     
-    if (tab === 'list') renderProgressList();
-}
-
-// --- QUIZ FUNCTIONS ---
-async function fetchImage() {
-    const res = await fetch("/random_image");
-    if (res.ok) {
-        loadData(await res.json());
-        hasFailedCurrent = false;
-    }
+    const res = await fetch(`/get_image/${target.id}`);
+    if (!res.ok) return nextImage();
+    
+    const data = await res.json();
+    currentSpecies = target;
+    document.getElementById('quiz-img').src = data.url;
+    document.getElementById('citation').textContent = data.photographer;
+    document.getElementById('answer').value = "";
+    document.getElementById('feedback').textContent = "";
+    document.getElementById('answer').focus();
+    updateStatsDisplay(target.scientific_name);
 }
 
 async function getHint() {
-    if (!currentData) return;
-    const res = await fetch(`/hint_image/${currentData.species_id}`);
-    if (res.ok) loadData(await res.json());
-}
-
-function loadData(data) {
-    currentData = data;
-    document.getElementById("species-image").src = data.url;
-    document.getElementById("citation").textContent = `Photo: ${data.photographer}`;
-    document.getElementById("answer").value = "";
-    document.getElementById("feedback").textContent = "";
-    document.getElementById("answer").focus();
-}
-
-async function checkAnswer(answer) {
-    if (!currentData) return;
-    
-    const res = await fetch("/check_answer", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ species_id: currentData.species_id, answer: answer })
-    });
-    const result = await res.json();
-    const fb = document.getElementById("feedback");
-
-    // Update Local Stats
-    updateStreak(result.correct_sci_name, result.correct, hasFailedCurrent);
-
-    if (result.correct) {
-        fb.textContent = hasFailedCurrent ? "✅ Correct (Retry)" : "✅ Correct!";
-        fb.className = "feedback correct";
-        setTimeout(fetchImage, 1500);
-    } else {
-        fb.textContent = `❌ ${result.correct_name}`;
-        fb.className = "feedback incorrect";
-        hasFailedCurrent = true;
+    if(!currentSpecies) return;
+    const res = await fetch(`/get_image/${currentSpecies.id}?hint=true`);
+    if(res.ok) {
+        const data = await res.json();
+        document.getElementById('quiz-img').src = data.url;
     }
 }
 
-async function reportBadImage() {
-    if (!currentData || !confirm("Hide this image forever?")) return;
-    await fetch("/report_bad_image", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ image_id: currentData.image_id })
-    });
-    getHint(); // Try to replace it
-}
-
-// --- RENDER FUNCTIONS ---
-function updateCounters() {
-    const stats = getStats();
-    let mastered = 0;
-    let learning = 0;
-    Object.values(stats).forEach(s => {
-        if (s.streak >= 2) mastered++;
-        else if (s.streak === 1) learning++;
-    });
-    document.getElementById("count-mastered").textContent = mastered;
-    document.getElementById("count-learning").textContent = learning;
-}
-
-async function renderProgressList() {
-    // 1. Get full list of species from Server
-    const res = await fetch("/species_list");
-    const allSpecies = await res.json();
-    
-    // 2. Merge with Local Stats
-    const localStats = getStats();
-    const listEl = document.getElementById("progress-list");
-    listEl.innerHTML = "";
-    
-    allSpecies.forEach(sp => {
-        const sci = sp.scientific_name;
-        const stat = localStats[sci] || { streak: 0 };
-        
-        let badge = '<span class="badge badge-new">New</span>';
-        if (stat.streak >= 2) badge = '<span class="badge badge-mastered">Mastered</span>';
-        else if (stat.streak === 1) badge = '<span class="badge badge-learning">Learning</span>';
-        
-        listEl.innerHTML += `
-        <div class="list-item">
-            <div>
-                <div style="font-weight:bold; font-style:italic;">${sci}</div>
-                <div style="font-size:14px; color:#666;">${sp.common_name}</div>
-            </div>
-            ${badge}
-        </div>`;
-    });
-}
-
-// Init
-document.getElementById("answer").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") checkAnswer(e.target.value.trim());
+document.getElementById('answer').addEventListener('keydown', (e) => {
+    if (e.key === "Enter") checkAnswer();
 });
-fetchImage();
-updateCounters();
+
+function checkAnswer() {
+    if (!currentSpecies) return;
+    const input = document.getElementById('answer').value.trim().toLowerCase();
+    const sci = currentSpecies.scientific_name.toLowerCase();
+    const com = currentSpecies.common_name.toLowerCase();
+    const fb = document.getElementById('feedback');
+    const stats = getStats();
+    if (!stats[currentSpecies.scientific_name]) stats[currentSpecies.scientific_name] = {streak: 0};
+
+    if (input === sci || input === com) {
+        fb.textContent = "✅ Correct! " + currentSpecies.scientific_name;
+        fb.className = "feedback correct";
+        stats[currentSpecies.scientific_name].streak += 1;
+        saveStats(stats);
+        setTimeout(nextImage, 1500);
+    } else {
+        fb.textContent = `❌ ${currentSpecies.scientific_name} (${currentSpecies.common_name})`;
+        fb.className = "feedback incorrect";
+        stats[currentSpecies.scientific_name].streak = 0;
+        saveStats(stats);
+    }
+    updateStatsDisplay(currentSpecies.scientific_name);
+}
+
+function updateStatsDisplay(sciName) {
+    const stats = getStats();
+    const s = stats[sciName] || {streak: 0};
+    document.getElementById('streak-disp').textContent = s.streak;
+    const mastered = Object.values(stats).filter(x => x.streak >= 2).length;
+    document.getElementById('mastered-disp').textContent = mastered;
+}
+
+function switchTab(id) {
+    document.querySelectorAll('.tab-content').forEach(el => el.classList.add('hidden'));
+    document.getElementById(id).classList.remove('hidden');
+    document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+    event.target.classList.add('active');
+    if(id === 'list') renderProgress();
+}
+
+function renderProgress() {
+    const stats = getStats();
+    const list = document.getElementById('progress-list');
+    list.innerHTML = allSpecies.map(s => {
+        const streak = (stats[s.scientific_name] || {streak: 0}).streak;
+        let color = streak >= 2 ? 'green' : (streak > 0 ? 'orange' : '#ccc');
+        return `<div style="padding:10px; border-bottom:1px solid #eee; display:flex; justify-content:space-between;">
+            <span>${s.scientific_name}</span>
+            <span style="color:${color}; font-weight:bold">${streak >= 2 ? 'Mastered' : streak}</span>
+        </div>`
+    }).join('');
+}
+
+async function refreshData() {
+    if(!confirm("Reload data from Google Sheets? This takes ~30s.")) return;
+    await fetch('/refresh_db', {method: 'POST'});
+    alert("Updating! Wait 30s then reload.");
+}
+
+init();
 </script>
 </body>
 </html>
 """
 
-def get_db():
+# --- ROUTES ---
+@app.on_event("startup")
+async def startup_event():
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute("SELECT count(*) FROM species")
+        conn.close()
+    except:
+        asyncio.create_task(rebuild_database())
+
+@app.get("/")
+def home():
+    return HTMLResponse(html_content)
+
+@app.get("/species_data")
+def get_species_data():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    return conn
-
-@app.get("/", response_class=HTMLResponse)
-def read_index():
-    return HTMLResponse(content=html_content)
-
-@app.get("/manifest.json")
-def get_manifest():
-    return JSONResponse({
-        "name": "Clovis Plants",
-        "short_name": "Plants",
-        "start_url": "/",
-        "display": "standalone",
-        "background_color": "#ffffff",
-        "theme_color": "#4CAF50",
-        "icons": [
-            {"src": "https://img.icons8.com/color/192/000000/leaf.png", "sizes": "192x192", "type": "image/png"},
-            {"src": "https://img.icons8.com/color/512/000000/leaf.png", "sizes": "512x512", "type": "image/png"}
-        ]
-    })
-
-# --- API ENDPOINTS ---
-
-@app.get("/random_image")
-def random_image():
-    conn = get_db()
-    # Pull random image (server doesn't care who the user is)
-    row = conn.execute("SELECT id, species_id, url, photographer, license FROM images WHERE hidden=0 ORDER BY RANDOM() LIMIT 1").fetchone()
+    rows = conn.execute("SELECT * FROM species").fetchall()
     conn.close()
-    if not row: return JSONResponse({"error": "No images"}, 404)
+    return [dict(r) for r in rows]
+
+@app.get("/get_image/{species_id}")
+def get_image(species_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT url, photographer FROM images WHERE species_id=? ORDER BY RANDOM() LIMIT 1", (species_id,)).fetchone()
+    conn.close()
+    if not row:
+        return JSONResponse({"error": "No image"}, status_code=404)
     return dict(row)
 
-@app.get("/hint_image/{species_id}")
-def hint_image(species_id: int):
-    conn = get_db()
-    row = conn.execute("SELECT id, species_id, url, photographer, license FROM images WHERE species_id=? AND hidden=0 ORDER BY RANDOM() LIMIT 1", (species_id,)).fetchone()
-    conn.close()
-    if not row: return JSONResponse({"error": "No images"}, 404)
-    return dict(row)
-
-@app.post("/check_answer")
-async def check_answer(data: dict):
-    # Server only validates "Is this text correct for this ID?"
-    # It does NOT save stats anymore.
-    conn = get_db()
-    row = conn.execute("SELECT scientific_name, common_name FROM species WHERE id=?", (data["species_id"],)).fetchone()
-    conn.close()
-    
-    sci = row["scientific_name"]
-    com = row["common_name"] or ""
-    ans = data.get("answer", "").strip().lower()
-    
-    is_correct = (ans == sci.lower()) or (ans == com.lower())
-    
-    return {
-        "correct": is_correct,
-        "correct_name": f"{sci} ({com})" if com else sci,
-        "correct_sci_name": sci # needed for local storage key
-    }
-
-@app.get("/species_list")
-def species_list():
-    conn = get_db()
-    rows = conn.execute("SELECT scientific_name, common_name FROM species ORDER BY scientific_name").fetchall()
-    conn.close()
-    return [dict(row) for row in rows]
-
-@app.post("/report_bad_image")
-def report_bad_image(data: dict):
-    conn = get_db()
-    conn.execute("UPDATE images SET hidden=1 WHERE id=?", (data["image_id"],))
-    conn.commit()
-    conn.close()
-    return {"status": "ok"}
+@app.post("/refresh_db")
+async def force_refresh(background_tasks: BackgroundTasks):
+    background_tasks.add_task(rebuild_database)
+    return {"status": "started"}
